@@ -19,17 +19,17 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Install Bandit
-        run: python -m pip install bandit==1.9.4
+      - name: Install Bandit with SARIF support
+        run: python -m pip install 'bandit[sarif]==1.9.4'
 
-      - name: Run Bandit and generate report
-        run: python -m bandit -r copyparty --exit-zero -f json -o bandit.json
+      - name: Run Bandit and generate SARIF
+        run: python -m bandit -r copyparty --exit-zero -f sarif -o bandit.sarif
 
-      - name: Save Bandit report
+      - name: Save SARIF report
         uses: actions/upload-artifact@v7
         with:
-          name: Bandit-JSON
-          path: bandit.json
+          name: Bandit-SARIF
+          path: bandit.sarif
           if-no-files-found: error
 
       - name: Security Gate
@@ -37,27 +37,56 @@ jobs:
         run: |
           python - <<'PY'
           import json
+          import re
           from pathlib import Path
 
-          report = json.loads(Path("bandit.json").read_text(encoding="utf-8"))
+          report = json.loads(Path("bandit.sarif").read_text(encoding="utf-8"))
+          if report.get("version") != "2.1.0" or not report.get("runs"):
+              raise SystemExit("Invalid SARIF report")
+
           blocked = 0
+          scan_errors = 0
 
-          for finding in report["results"]:
-              cwe = (finding.get("issue_cwe") or {}).get("id")
-              if finding["issue_severity"] != "HIGH" or not isinstance(cwe, int) or cwe <= 0:
-                  continue
+          for run in report["runs"]:
+              rules = {rule["id"]: rule for rule in run["tool"]["driver"].get("rules", [])}
 
-              blocked += 1
-              print(
-                  f"BLOCKED | CWE-{cwe} | {finding['test_id']} | "
-                  f"{finding['filename']}:{finding['line_number']}"
-              )
+              for result in run.get("results", []):
+                  if result.get("properties", {}).get("issue_severity") != "HIGH":
+                      continue
 
-          errors = report["errors"]
-          for error in errors:
-              print(f"SCAN ERROR | {error}")
+                  rule_id = result["ruleId"]
+                  tags = rules[rule_id].get("properties", {}).get("tags", [])
+                  cwes = set()
+                  for tag in tags:
+                      match = re.fullmatch(r"external/cwe/cwe-(\d+)", tag)
+                      if match and int(match[1]) > 0:
+                          cwes.add(f"CWE-{int(match[1])}")
 
-          print(f"Blocking findings: {blocked}")
-          print("Security Gate: FAIL" if blocked or errors else "Security Gate: PASS")
-          raise SystemExit(1 if blocked or errors else 0)
+                  if not cwes:
+                      continue
+
+                  blocked += 1
+                  locations = result.get("locations") or [{}]
+                  location = locations[0].get("physicalLocation", {})
+                  path = location.get("artifactLocation", {}).get("uri", "?")
+                  line = location.get("region", {}).get("startLine", "?")
+                  print(f"BLOCKED | HIGH | {', '.join(sorted(cwes))} | {rule_id} | {path}:{line}")
+
+              for invocation in run.get("invocations", []):
+                  if invocation.get("executionSuccessful") is False:
+                      scan_errors += 1
+                      print("SCAN ERROR | Bandit execution failed")
+
+                  notifications = (
+                      invocation.get("toolConfigurationNotifications", [])
+                      + invocation.get("toolExecutionNotifications", [])
+                  )
+                  for note in notifications:
+                      if note.get("level") == "error":
+                          scan_errors += 1
+                          print(f"SCAN ERROR | {note['message']['text']}")
+
+          print(f"Blocking findings: {blocked}. Scan errors: {scan_errors}.")
+          print("Security Gate: FAIL" if blocked or scan_errors else "Security Gate: PASS")
+          raise SystemExit(1 if blocked or scan_errors else 0)
           PY
