@@ -1,85 +1,63 @@
+name: Bandit Security Gate
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  bandit:
+    name: Bandit Security Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - name: Install Bandit
+        run: python -m pip install bandit==1.9.4
+
+      - name: Run Bandit and generate report
+        run: python -m bandit -r copyparty --exit-zero -f json -o bandit.json
+
+      - name: Save Bandit report
+        uses: actions/upload-artifact@v7
+        with:
+          name: Bandit-JSON
+          path: bandit.json
+          if-no-files-found: error
+
       - name: Security Gate
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $minimumSeverity = 7.0
-          $violations = 0
-          $withoutScore = 0
-          $files = @(Get-ChildItem -LiteralPath 'sarif-results' -Filter '*.sarif' -File -Recurse)
+          python - <<'PY'
+          import json
+          from pathlib import Path
 
-          if ($files.Count -eq 0) {
-              throw 'No SARIF reports found.'
-          }
+          report = json.loads(Path("bandit.json").read_text(encoding="utf-8"))
+          blocked = 0
 
-          foreach ($file in $files) {
-              $sarif = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+          for finding in report["results"]:
+              cwe = (finding.get("issue_cwe") or {}).get("id")
+              if finding["issue_severity"] != "HIGH" or not isinstance(cwe, int) or cwe <= 0:
+                  continue
 
-              if (-not $sarif.runs) {
-                  throw "Invalid SARIF report: $($file.Name)"
-              }
+              blocked += 1
+              print(
+                  f"BLOCKED | CWE-{cwe} | {finding['test_id']} | "
+                  f"{finding['filename']}:{finding['line_number']}"
+              )
 
-              foreach ($run in $sarif.runs) {
-                  $rules = @{}
-                  $components = @($run.tool.extensions) + @($run.tool.driver)
+          errors = report["errors"]
+          for error in errors:
+              print(f"SCAN ERROR | {error}")
 
-                  foreach ($component in $components) {
-                      foreach ($rule in $component.rules) {
-                          $rules[$rule.id] = $rule
-                      }
-                  }
-
-                  foreach ($result in $run.results) {
-                      $ruleId = $result.ruleId ?? $result.rule.id
-                      if (-not $ruleId -or -not $rules.ContainsKey($ruleId)) {
-                          throw "Could not resolve SARIF rule: $ruleId"
-                      }
-
-                      $rule = $rules[$ruleId]
-                      $cwes = @(
-                          foreach ($tag in $rule.properties.tags) {
-                              if ($tag -match '^external/cwe/cwe-(\d+)$') {
-                                  "CWE-$([int]$Matches[1])"
-                              }
-                          }
-                      )
-
-                      if ($cwes.Count -eq 0) {
-                          continue
-                      }
-
-                      $severity = [decimal]0
-                      $hasScore = [decimal]::TryParse(
-                          [string]$rule.properties.'security-severity',
-                          [System.Globalization.NumberStyles]::Float,
-                          [System.Globalization.CultureInfo]::InvariantCulture,
-                          [ref]$severity
-                      )
-
-                      if (-not $hasScore) {
-                          $withoutScore++
-                          Write-Warning "CWE-tagged result without a numeric score: $ruleId"
-                          continue
-                      }
-
-                      if ($severity -lt $minimumSeverity) {
-                          continue
-                      }
-
-                      $violations++
-                      $location = ($result.locations | Select-Object -First 1).physicalLocation
-                      Write-Host ("BLOCKED | severity={0} | {1} | {2} | {3}:{4}" -f
-                          $severity, ($cwes -join ', '), $ruleId,
-                          $location.artifactLocation.uri, $location.region.startLine)
-                  }
-              }
-          }
-
-          Write-Host "Blocking results: $violations"
-          Write-Host "CWE-tagged results without a numeric score: $withoutScore"
-
-          if ($violations -gt 0) {
-              Write-Host 'Security Gate: FAIL'
-              exit 1
-          }
-
-          Write-Host 'Security Gate: PASS'
+          print(f"Blocking findings: {blocked}")
+          print("Security Gate: FAIL" if blocked or errors else "Security Gate: PASS")
+          raise SystemExit(1 if blocked or errors else 0)
+          PY
