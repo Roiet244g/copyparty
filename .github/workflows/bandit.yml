@@ -1,25 +1,85 @@
-name: Bandit Security Gate
+      - name: Security Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $minimumSeverity = 7.0
+          $violations = 0
+          $withoutScore = 0
+          $files = @(Get-ChildItem -LiteralPath 'sarif-results' -Filter '*.sarif' -File -Recurse)
 
-on: [push, pull_request]
+          if ($files.Count -eq 0) {
+              throw 'No SARIF reports found.'
+          }
 
-permissions:
-  contents: read
+          foreach ($file in $files) {
+              $sarif = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
 
-jobs:
-  bandit:
-    runs-on: ubuntu-latest
+              if (-not $sarif.runs) {
+                  throw "Invalid SARIF report: $($file.Name)"
+              }
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+              foreach ($run in $sarif.runs) {
+                  $rules = @{}
+                  $components = @($run.tool.extensions) + @($run.tool.driver)
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
+                  foreach ($component in $components) {
+                      foreach ($rule in $component.rules) {
+                          $rules[$rule.id] = $rule
+                      }
+                  }
 
-      - name: Install Bandit
-        run: python -m pip install bandit==1.9.4
+                  foreach ($result in $run.results) {
+                      $ruleId = $result.ruleId ?? $result.rule.id
+                      if (-not $ruleId -or -not $rules.ContainsKey($ruleId)) {
+                          throw "Could not resolve SARIF rule: $ruleId"
+                      }
 
-      - name: Run Bandit security gate
-        run: python -m bandit -r copyparty --severity-level high
+                      $rule = $rules[$ruleId]
+                      $cwes = @(
+                          foreach ($tag in $rule.properties.tags) {
+                              if ($tag -match '^external/cwe/cwe-(\d+)$') {
+                                  "CWE-$([int]$Matches[1])"
+                              }
+                          }
+                      )
+
+                      if ($cwes.Count -eq 0) {
+                          continue
+                      }
+
+                      $severity = [decimal]0
+                      $hasScore = [decimal]::TryParse(
+                          [string]$rule.properties.'security-severity',
+                          [System.Globalization.NumberStyles]::Float,
+                          [System.Globalization.CultureInfo]::InvariantCulture,
+                          [ref]$severity
+                      )
+
+                      if (-not $hasScore) {
+                          $withoutScore++
+                          Write-Warning "CWE-tagged result without a numeric score: $ruleId"
+                          continue
+                      }
+
+                      if ($severity -lt $minimumSeverity) {
+                          continue
+                      }
+
+                      $violations++
+                      $location = ($result.locations | Select-Object -First 1).physicalLocation
+                      Write-Host ("BLOCKED | severity={0} | {1} | {2} | {3}:{4}" -f
+                          $severity, ($cwes -join ', '), $ruleId,
+                          $location.artifactLocation.uri, $location.region.startLine)
+                  }
+              }
+          }
+
+          Write-Host "Blocking results: $violations"
+          Write-Host "CWE-tagged results without a numeric score: $withoutScore"
+
+          if ($violations -gt 0) {
+              Write-Host 'Security Gate: FAIL'
+              exit 1
+          }
+
+          Write-Host 'Security Gate: PASS'
